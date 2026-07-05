@@ -33,6 +33,12 @@ def main() -> None:
                     choices=["tiny", "base", "small", "medium", "large"],
                     help="Whisper model for transcription (default: base — fast; "
                          "pick medium/large for tricky audio, they download more and run slower)")
+    ap.add_argument("--asr-backend", default="whisper",
+                    choices=["whisper", "funasr", "auto"],
+                    help="ASR backend for audio transcription (default: whisper). "
+                         "funasr: Alibaba FunASR, best for Chinese (170x realtime, ~3-5%% WER). "
+                         "auto: funasr for --lang zh, whisper otherwise. "
+                         "Install: pip install funasr)")
     ap.add_argument("--dedup-threshold", type=float, default=8,
                     help="Percent of pixels that must change for a frame to count as new; "
                          "higher = fewer frames kept (default: 8)")
@@ -65,7 +71,8 @@ def main() -> None:
             scene=args.scene, fps_floor=args.fps_floor, max_frames=args.max_frames,
             lang=args.lang, cookies=args.cookies, cookies_from_browser=args.cookies_from_browser,
             do_transcribe=not args.no_transcribe,
-            whisper_model=args.whisper_model, dedup_threshold=args.dedup_threshold,
+            whisper_model=args.whisper_model, asr_backend=args.asr_backend,
+            dedup_threshold=args.dedup_threshold,
             dedup_window=args.dedup_window, keep_audio=args.keep_audio, report=args.report,
             why=args.why,
         )

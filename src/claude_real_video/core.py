@@ -281,14 +281,20 @@ def extract_full_audio(video: str, out_dir: str) -> str | None:
     return dst if os.path.exists(dst) and os.path.getsize(dst) > 0 else None
 
 
+def _extract_wav(video: str, out_dir: str) -> str | None:
+    """Extract 16kHz mono WAV from video for ASR."""
+    wav = os.path.join(out_dir, "audio.wav")
+    _run(["ffmpeg", "-y", "-i", video, "-vn", "-ar", "16000", "-ac", "1", wav,
+          "-hide_banner", "-loglevel", "error"])
+    return wav if os.path.exists(wav) else None
+
+
 def transcribe(video: str, out_dir: str, lang: str | None, model: str = "base") -> str | None:
     """Optional: extract audio + run Whisper if the `whisper` CLI is installed."""
     if not _have("whisper"):
         return None
-    wav = os.path.join(out_dir, "audio.wav")
-    _run(["ffmpeg", "-i", video, "-vn", "-ar", "16000", "-ac", "1", wav,
-          "-hide_banner", "-loglevel", "error"])
-    if not os.path.exists(wav):
+    wav = _extract_wav(video, out_dir)
+    if not wav:
         return None
     cmd = ["whisper", wav, "--model", model, "--output_format", "txt", "--output_dir", out_dir]
     if lang and lang != "auto":
@@ -299,6 +305,55 @@ def transcribe(video: str, out_dir: str, lang: str | None, model: str = "base") 
     if os.path.exists(src):
         os.replace(src, dst)
         return dst
+    return None
+
+
+def _have_funasr() -> bool:
+    """True if FunASR is installed and importable."""
+    try:
+        import funasr  # noqa: F401
+        return True
+    except ImportError:
+        return False
+
+
+def transcribe_funasr(video: str, out_dir: str, lang: str | None = None) -> str | None:
+    """Transcribe audio with FunASR (Alibaba DAMO Academy).
+
+    Uses paraformer-large for best Chinese accuracy — 170x realtime, ~3-5% WER
+    (vs Whisper large's ~10-15% on Chinese). Falls back to None if FunASR is
+    not installed (pip install funasr).
+    """
+    if not _have_funasr():
+        return None
+    wav = _extract_wav(video, out_dir)
+    if not wav:
+        return None
+    try:
+        from funasr import AutoModel
+    except ImportError:
+        return None
+
+    # Choose the best model for the language
+    if lang == "zh":
+        model_name = "iic/speech_paraformer-large-vad-punc_asr_nat-zh-cn-16k-common-vocab8404-pytorch"
+    else:
+        # FunASR also supports multilingual models
+        model_name = "iic/speech_paraformer-large_asr_nat-zh-cn-16k-common-vocab8404-pytorch"
+
+    model = AutoModel(
+        model=model_name,
+        disable_update=True,
+        device="cpu",
+    )
+    res = model.generate(input=wav)
+    if res and len(res) > 0:
+        text = res[0].get("text", "").strip() if isinstance(res[0], dict) else str(res[0])
+        if text:
+            dst = os.path.join(out_dir, "transcript.txt")
+            with open(dst, "w", encoding="utf-8") as f:
+                f.write(text + "\n")
+            return dst
     return None
 
 
@@ -350,7 +405,9 @@ def save_to_kb(kb_dir: str, manifest_path: str, src: str) -> str:
 def process(src: str, out_dir: str, *, scene: float = 0.30, fps_floor: float = 1.0,
             max_frames: int = 150, lang: str | None = "auto", cookies: str | None = None,
             do_transcribe: bool = True, dedup_threshold: float = 8, dedup_window: int = 4,
-            keep_audio: bool = False, report: bool = False, why: str | None = None, whisper_model: str = "base", cookies_from_browser: str | None = None) -> Result:
+            keep_audio: bool = False, report: bool = False, why: str | None = None,
+            whisper_model: str = "base", asr_backend: str = "whisper",
+            cookies_from_browser: str | None = None) -> Result:
     os.makedirs(out_dir, exist_ok=True)
     frames_dir = os.path.join(out_dir, "frames")
     video = fetch_video(src, out_dir, cookies=cookies, cookies_from_browser=cookies_from_browser)
@@ -361,20 +418,43 @@ def process(src: str, out_dir: str, *, scene: float = 0.30, fps_floor: float = 1
     report_path = write_report(out_dir, records, dedup_threshold, dedup_window) if report else None
 
     # Text for the LLM: prefer subtitles the video already has (faster + more
-    # accurate); only fall back to Whisper when there are none. Be honest about
-    # *why* there's no transcript — a silent video is not a missing whisper install.
+    # accurate); only fall back to ASR when there are none. Be honest about
+    # *why* there's no transcript — a silent video is not a missing backend.
+    #
+    # ASR backend selection:
+    #   - "whisper" (default): openai-whisper CLI, good for English
+    #   - "funasr": Alibaba FunASR (paraformer-large), best for Chinese (3-5% WER)
+    #   - "auto": FunASR for zh, Whisper for everything else
     transcript = None
+    asr_used: str | None = None
     if not do_transcribe:
         note = "(skipped: --no-transcribe)"
     elif (transcript := existing_subtitles(src, video, out_dir)):
         note = f"{transcript} (from the video's own subtitles)"
-    elif not _have("whisper"):
-        note = "(none — no existing subtitles; install whisper to transcribe: pip install openai-whisper)"
-    elif not _has_audio(video):
-        note = "(none — this video has no subtitles and no audio track)"
     else:
-        transcript = transcribe(video, out_dir, lang, model=whisper_model)
-        note = f"{transcript} (transcribed by whisper)" if transcript else "(none — transcription failed)"
+        # Resolve --asr-backend auto
+        backend = asr_backend
+        if backend == "auto":
+            backend = "funasr" if lang == "zh" else "whisper"
+
+        if backend == "funasr":
+            if not _have_funasr():
+                note = "(none — no existing subtitles; install funasr to transcribe: pip install funasr)"
+            elif not _has_audio(video):
+                note = "(none — this video has no subtitles and no audio track)"
+            else:
+                transcript = transcribe_funasr(video, out_dir, lang)
+                asr_used = "funasr"
+                note = f"{transcript} (transcribed by funasr)" if transcript else "(none — funasr transcription failed)"
+        else:
+            if not _have("whisper"):
+                note = "(none — no existing subtitles; install whisper to transcribe: pip install openai-whisper)"
+            elif not _has_audio(video):
+                note = "(none — this video has no subtitles and no audio track)"
+            else:
+                transcript = transcribe(video, out_dir, lang, model=whisper_model)
+                asr_used = "whisper"
+                note = f"{transcript} (transcribed by whisper)" if transcript else "(none — transcription failed)"
 
     # Optionally keep the full original soundtrack (music + speech + effects) for
     # models that can listen to audio directly — the transcript only has the words.
